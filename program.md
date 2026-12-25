@@ -15,13 +15,60 @@ To set up a new experiment, work with the user to:
    - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Read-only.
    - `train.py` — the only file you edit. Contains the looped GPT model, optimizer, hyperparameters, and training loop.
    - `tests/test_looped.py` — optional CPU guardrails. Run `python -m unittest discover -s tests -v` when useful; do not edit tests to hide a failure.
-4. **Verify data exists**: Check that `~/.cache/autoresearch/` contains data shards and a tokenizer. If not, tell the human to run `uv run prepare.py`. Actual training and `evaluate_bpb` require a CUDA GPU.
+4. **Verify data exists**: Check that `~/.cache/autoresearch/` contains data shards and a tokenizer. If not, tell the human to run `uv run prepare.py`. Actual training and `evaluate_bpb` require a CUDA GPU. If this machine has no NVIDIA GPU, stop and use "Local DirectML iGPU mode" below instead.
 5. **Initialize `results.tsv`**: Create `results.tsv` with just the header row. The baseline will be recorded after the first run.
 6. **Confirm and go**: Confirm setup looks good.
 
 Once you get confirmation, kick off the experimentation.
 
+## Local DirectML iGPU mode (no NVIDIA GPU)
+
+Use this mode only when the machine has no CUDA GPU but has a DirectX 12 GPU that works with `torch-directml`. It runs the same looped model and Muon + AdamW optimizer on a smaller local profile. **Local `val_bpb` is byte-level TinyShakespeare bits per byte and is NOT comparable to the upstream BPE/climbmix/CUDA `val_bpb`.** Keep local and CUDA experiments on separate branches and result files; never compare or merge their scores.
+
+### Local setup
+
+The environment and dataset are prepared once by the human (the agent does not install packages or replace the dataset):
+
+```powershell
+uv venv --python 3.12 .venv-igpu
+uv pip install --python .venv-igpu\Scripts\python.exe -r igpu\requirements.txt
+.venv-igpu\Scripts\python.exe igpu\prepare.py
+```
+
+Then, for an autonomous local run:
+
+1. Create a separate branch from the current baseline, e.g. `autoresearch/<tag>-igpu` (not an upstream CUDA branch).
+2. Verify the local data exists in `~/.cache/looped-autoresearch/igpu/` (`train.bin`, `val.bin`, `meta.json`). If not, ask the human to run `igpu/prepare.py`.
+3. Initialize `results_igpu.tsv` with its header row: `commit`, `val_bpb`, `status`, `description` (tab-separated). It records local-only results; `results.tsv` remains for real CUDA runs.
+4. Run the untouched local baseline first to establish the local reference score. On the reference machine (Ryzen 5 7530U Radeon iGPU), the untouched local baseline scored `2.496166` local `val_bpb` in 131 steps / 301.5 s training (319.9 s total); see `README.md` for the hardware table. If your score differs wildly, confirm the profile and local data are unmodified.
+
+### What may be edited locally
+
+- Prefer portable model/optimizer changes in `train.py`; local profile constants and local training-loop changes go in `igpu/train.py`.
+- Both `train.py` tests (`python -m unittest discover -s tests -v`) and the real local training command must keep working. Do not edit tests to hide a failure.
+- **Read-only:** `prepare.py`, `igpu/prepare.py`, the local dataset/split/metric, and `tests/`. Do not change the evaluation protocol, byte tokenizer, or data split to move the goalposts. Do not add dependencies; use `.venv-igpu` as prepared.
+- Local profile at baseline: effective `DEPTH=4`, `N_LOOPS=2` → 2 unique blocks, width 256, sequence length 256, vocab 256, batch 8192 tokens, ~1.77M parameters. The fixed budget is 300 seconds after 3 warmup steps, in FP32 on the DirectML device. DirectML does not support bfloat16 or `torch.compile`; those fallbacks are part of the local profile, not bugs.
+- Keep the model looped by default (shared blocks applied recurrently). Local score wins are hypotheses about the looped architecture until confirmed by a CUDA run under the real protocol.
+
+### Local experiment loop
+
+The overall commit/keep/discard discipline is the same as the CUDA loop below, with these substitutions:
+
+```powershell
+# From the repository root, on the autoresearch/<tag>-igpu branch
+New-Item -ItemType Directory -Force results | Out-Null
+cmd /c ".venv-igpu\Scripts\python.exe igpu\train.py > results\igpu_run.log 2>&1"
+Select-String -Path results\igpu_run.log -Pattern '^val_bpb:|^total_seconds:|^num_steps:|^num_params_M:|^depth:|^unique_layers:|^n_loops:|^device:'
+```
+
+- Each run trains for a fixed **300 seconds** of local training time (plus warmup and evaluation; expect roughly 5-6 minutes wall clock). A valid run must end with the `---` summary containing `val_bpb:`. If it exits without that summary, inspect the tail of `results\igpu_run.log` (stdout and stderr are both captured there). The experimental `torch-directml` build occasionally exits silently with code `-1`; treat that as an infrastructure crash and retry the same commit once before logging it as a crash. If it truly crashes repeatedly, exceeds 10 minutes, or reaches `FAIL`, treat it as a failed experiment as in the CUDA loop.
+- Log the result in `results_igpu.tsv` (not committed): `commit`, local `val_bpb` (use `0.000000` for crashes), `keep` / `discard` / `crash`, and a short description including local profile details if you changed depth/width/loops.
+- Keep the commit only if local `val_bpb` improves and tests pass; otherwise reset to the previous commit and discard. Never leave `results_igpu.tsv` or logs tracked.
+- The local loop is for developing and sanity-checking ideas on this machine. To claim an upstream contribution, copy the portable changes to a CUDA branch and establish a real 5-minute CUDA baseline and result separately.
+
 ## Experimentation
+
+The commands in this section are for a CUDA GPU. On a machine with no CUDA GPU, use the local DirectML commands above instead; the upstream protocol (fixed 5-minute training, single editable training file, held-out `val_bpb`, keep only improvements) still applies.
 
 Each experiment runs on a single GPU. The training script runs for a **fixed time budget of 5 minutes** (wall clock training time, excluding startup/compilation). You launch it simply as: `uv run train.py`.
 

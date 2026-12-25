@@ -1,0 +1,10 @@
+# DirectML iGPU environment (Windows 10/11 + DirectX 12 GPU).
+# Install into a separate environment, e.g.:
+#   uv venv --python 3.12 .venv-igpu
+#   uv pip install --python .venv-igpu/Scripts/python.exe -r igpu/requirements.txt
+#
+# torch-directml pins torch 2.4.1; do not install it into the CUDA .venv.
+torch==2.4.1
+torchvision==0.19.1
+torch-directml==0.2.5.dev240914
+numpy>=2.0

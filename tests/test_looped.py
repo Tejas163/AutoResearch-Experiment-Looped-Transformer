@@ -128,6 +128,25 @@ class LoopedForwardTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(grad).all())
             self.assertGreater(grad.norm().item(), 0.0)
 
+    def test_float32_init_for_directml_cpu_profile(self):
+        # DirectML does not support bfloat16; the local profile initializes all
+        # parameters plus rotary tables in float32 on CPU before moving to the GPU.
+        torch.manual_seed(5)
+        with torch.device("meta"):
+            model = GPT(tiny_config())
+        model.to_empty(device="cpu")
+        model.init_weights(embed_dtype=torch.float32)
+        dtypes = {p.dtype for p in model.parameters()} | {model.cos.dtype, model.sin.dtype}
+        self.assertEqual(dtypes, {torch.float32})
+        x = torch.randint(0, 64, (2, 12))
+        y = torch.randint(0, 64, (2, 12))
+        loss = model(x, y)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        for name, param in model.named_parameters():
+            self.assertIsNotNone(param.grad, f"missing gradient for {name}")
+            self.assertTrue(torch.isfinite(param.grad).all(), f"non-finite gradient for {name}")
+
     def test_causality_with_loops_and_mixed_windows(self):
         model = make_model(window_pattern="SL")
         model.eval()

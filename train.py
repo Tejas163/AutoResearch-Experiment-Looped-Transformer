@@ -98,7 +98,7 @@ def causal_attention(q, k, v, window_size):
         kj = torch.arange(T, device=q.device)[None, :]
         allowed = (kj <= qi + right) & (kj >= qi - left)
         mask = torch.zeros((T, T), device=q.device, dtype=q.dtype)
-        mask = mask.masked_fill(~allowed, float("-inf"))
+        mask.masked_fill_(~allowed, float("-inf"))
         y = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask)
     return y.transpose(1, 2).contiguous()
 
@@ -197,8 +197,13 @@ class GPT(nn.Module):
         self.register_buffer("sin", sin, persistent=False)
 
     @torch.no_grad()
-    def init_weights(self):
-        # Embedding and unembedding
+    def init_weights(self, embed_dtype=torch.bfloat16):
+        """Initialize weights.
+
+        CUDA training uses bfloat16 embeddings and rotary tables (the default,
+        matching upstream). CPU and DirectML runs pass torch.float32 because
+        DirectML does not support bfloat16.
+        """
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
         # Transformer blocks
@@ -224,14 +229,17 @@ class GPT(nn.Module):
                 torch.nn.init.zeros_(block.attn.ve_gate.weight)
         # Rotary embeddings
         head_dim = self.config.n_embd // self.config.n_head
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        cos, sin = self._precompute_rotary_embeddings(
+            self.rotary_seq_len, head_dim, dtype=embed_dtype
+        )
         self.cos, self.sin = cos, sin
-        # Cast embeddings to bf16
-        self.transformer.wte.to(dtype=torch.bfloat16)
+        # Cast embeddings to the requested dtype (bfloat16 on CUDA by default)
+        self.transformer.wte.to(dtype=embed_dtype)
         for ve in self.value_embeds.values():
-            ve.to(dtype=torch.bfloat16)
+            ve.to(dtype=embed_dtype)
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
+    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None,
+                                      dtype=torch.bfloat16):
         if device is None:
             device = self.transformer.wte.weight.device
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
@@ -239,7 +247,7 @@ class GPT(nn.Module):
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
-        cos, sin = cos.bfloat16(), sin.bfloat16()
+        cos, sin = cos.to(dtype), sin.to(dtype)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :]
         return cos, sin
 
@@ -380,8 +388,10 @@ def _compile_step(fn):
 @_compile_step
 def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
     p.mul_(1 - lr_t * wd_t)
-    exp_avg.lerp_(grad, 1 - beta1_t)
-    exp_avg_sq.lerp_(grad.square(), 1 - beta2_t)
+    # Cast scalar weights to the state dtype: required by older PyTorch (2.4)
+    # when a parameter (e.g. bf16 token embedding) differs from the fp32 scalar.
+    exp_avg.lerp_(grad, (1 - beta1_t).to(dtype=exp_avg.dtype))
+    exp_avg_sq.lerp_(grad.square(), (1 - beta2_t).to(dtype=exp_avg_sq.dtype))
     bias1 = 1 - beta1_t ** step_t
     bias2 = 1 - beta2_t ** step_t
     denom = (exp_avg_sq / bias2).sqrt() + eps_t
@@ -395,8 +405,11 @@ def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momen
     momentum = momentum_t.to(stacked_grads.dtype)
     momentum_buffer.lerp_(stacked_grads, 1 - momentum)
     g = stacked_grads.lerp_(momentum_buffer, momentum)
-    # Polar express orthogonalization
-    X = g.bfloat16()
+    # Polar express orthogonalization. CUDA computes this in bfloat16 as
+    # upstream does; DirectML does not support bfloat16, so use float32 there
+    # (and on CPU tests).
+    x_dtype = torch.bfloat16 if g.device.type == "cuda" else torch.float32
+    X = g.to(x_dtype)
     X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)
     if g.size(-2) > g.size(-1):
         for a, b, c in polar_express_coeffs[:ns_steps]:
@@ -433,17 +446,28 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
-        # 0-D CPU tensors to avoid torch.compile recompilation when values change
-        self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta1_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_eps_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_momentum_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        # 0-D tensors to avoid torch.compile recompilation when values change.
+        # Keep them on CPU for CPU/CUDA (upstream behavior). DirectML requires
+        # scalar operands to live on the same privateuseone device as the params.
+        first_param = next((p for group in self.param_groups for p in group['params']), None)
+        scalar_device = torch.device("cpu")
+        if first_param is not None and first_param.device.type not in ("cpu", "cuda"):
+            scalar_device = first_param.device
+        self._scalar_device = scalar_device
+
+        def scalar():
+            return torch.zeros((), dtype=torch.float32, device="cpu").to(scalar_device)
+
+        self._adamw_step_t = scalar()
+        self._adamw_lr_t = scalar()
+        self._adamw_beta1_t = scalar()
+        self._adamw_beta2_t = scalar()
+        self._adamw_eps_t = scalar()
+        self._adamw_wd_t = scalar()
+        self._muon_momentum_t = scalar()
+        self._muon_lr_t = scalar()
+        self._muon_wd_t = scalar()
+        self._muon_beta2_t = scalar()
 
     def _step_adamw(self, group):
         for p in group['params']:
