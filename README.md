@@ -1,92 +1,150 @@
-# autoresearch
+# Looped Autoresearch
 
-![teaser](progress.png)
+A fork of [karpathy/autoresearch](https://github.com/karpathy/autoresearch) that replaces the baseline GPT with a **looped transformer implemented from scratch** in `train.py`.
 
-*One day, frontier AI research used to be done by meat computers in between eating, sleeping, having other fun, and synchronizing once in a while using sound wave interconnect in the ritual of "group meeting". That era is long gone. Research is now entirely the domain of autonomous swarms of AI agents running across compute cluster megastructures in the skies. The agents claim that we are now in the 10,205th generation of the code base, in any case no one could tell if that's right or wrong as the "code" is now a self-modifying binary that has grown beyond human comprehension. This repo is the story of how it all began. -@karpathy, March 2026*.
+Everything that makes autoresearch useful is unchanged: an AI research agent edits a single training file, runs real 5-minute pretraining experiments on one GPU, checks validation bits-per-byte (`val_bpb`), and keeps only changes that improve the metric. The baseline is now a weight-shared, recurrent-depth transformer instead of a standard stacked GPT.
 
-The idea: give an AI agent a small but real LLM training setup and let it experiment autonomously overnight. It modifies the code, trains for 5 minutes, checks if the result improved, keeps or discards, and repeats. You wake up in the morning to a log of experiments and (hopefully) a better model. The training code here is a simplified single-GPU implementation of [nanochat](https://github.com/karpathy/nanochat). The core idea is that you're not touching any of the Python files like you normally would as a researcher. Instead, you are programming the `program.md` Markdown files that provide context to the AI agents and set up your autonomous research org. The default `program.md` in this repo is intentionally kept as a bare bones baseline, though it's obvious how one would iterate on it over time to find the "research org code" that achieves the fastest research progress, how you'd add more agents to the mix, etc. A bit more context on this project is here in this [tweet](https://x.com/karpathy/status/2029701092347630069) and [this tweet](https://x.com/karpathy/status/2031135152349524125).
+Upstream context, from [@karpathy](https://github.com/karpathy/autoresearch):
 
-## How it works
+> The idea: give an AI agent a small but real LLM training setup and let it experiment autonomously overnight. It modifies the code, trains for 5 minutes, checks if the result improved, keeps or discards, and repeats. You wake up in the morning to a log of experiments and (hopefully) a better model.
 
-The repo is deliberately kept small and only really has three files that matter:
+## What is a looped transformer?
 
-- **`prepare.py`** — fixed constants, one-time data prep (downloads training data, trains a BPE tokenizer), and runtime utilities (dataloader, evaluation). Not modified.
-- **`train.py`** — the single file the agent edits. Contains the full GPT model, optimizer (Muon + AdamW), and training loop. Everything is fair game: architecture, hyperparameters, optimizer, batch size, etc. **This file is edited and iterated on by the agent**.
-- **`program.md`** — baseline instructions for one agent. Point your agent here and let it go. **This file is edited and iterated on by the human**.
+A normal 8-layer transformer stores 8 distinct blocks. This baseline stores only **4 unique blocks** and applies that same stack **twice**:
 
-By design, training runs for a **fixed 5-minute time budget** (wall clock, excluding startup/compilation), regardless of the details of your compute. The metric is **val_bpb** (validation bits per byte) — lower is better, and vocab-size-independent so architectural changes are fairly compared.
+```text
+tokens ──► token embedding ──► RMSNorm ──► x0
+                                           │
+           ┌───────────────────────────────┘
+           ▼
+    for loop r = 0 .. R-1:                  R = 2 loops
+        x ← x + loop_embed[r]               learned per-loop vector
+        for block b = 0 .. L-1:             L = 4 unique, shared blocks
+            s ← r * L + b                   effective layer index, 0..7
+            x ← resid_scale[s] * x + x0_scale[s] * x0
+            x ← x + Attention_b(RMSNorm(x), window[s], value_embed_b)
+            x ← x + MLP_b(RMSNorm(x))
+           │
+           ▼
+    RMSNorm ──► lm_head ──► 15 * tanh(logits / 15)
+```
 
-If you are new to neural networks, this ["Dummy's Guide"](https://x.com/hooeem/status/2030720614752039185) looks pretty good for a lot more context.
+The effective depth is `L * R = 4 * 2 = 8`, the same as upstream. The width is also the same (`512`), so the model does the same amount of matrix work per token while storing about **42% fewer parameters**.
 
-## Quick start
+What is shared and what is per-step:
 
-**Requirements:** A single NVIDIA GPU (tested on H100), Python 3.10+, [uv](https://docs.astral.sh/uv/).
+| Component | Count | Shared across loops? |
+|---|---|---|
+| Attention + MLP blocks (`transformer.h`) | `n_layer` = 4 | **Yes** — one weight set per unique block |
+| Value embeddings (`value_embeds`) | on alternating unique blocks | **Yes** — tied to their block |
+| Residual and `x0` scalars (`resid_lambdas`, `x0_lambdas`) | `n_effective_layers` = 8 | No — one per effective step |
+| Loop embeddings (`loop_embeds`) | `n_loops` = 2 | No — one learned vector per loop |
+| Sliding-window schedule (`window_sizes`) | 8 effective entries | No — follows the pattern over effective steps |
+
+`loop_embeds` is zero-initialized, so at initialization the loops are exact weight-shared clones. As training proceeds, each loop learns a different additive vector while per-step residual scalars differentiate the layers further.
+
+Other components, kept from the upstream baseline: RMSNorm, RoPE, QK normalization, value residual embeddings (ResFormer-style), sliding-window attention with pattern `SSSL`, ReLU² MLP, logit softcap at 15, and the fused Muon + AdamW optimizer. Attention uses FlashAttention-3 on CUDA and falls back to PyTorch SDPA on CPU for tests.
+
+## Baseline configuration
+
+| Setting | Value |
+|---|---|
+| Effective depth (`DEPTH`) | 8 |
+| Unique blocks (`n_layer = DEPTH / N_LOOPS`) | 4 |
+| Loops (`N_LOOPS`) | 2 |
+| Model width | 512 |
+| Heads / head dim | 4 / 128 |
+| Vocab size | 8192 |
+| Context length | 2048 |
+| Sliding-window pattern | `SSSL` over effective layers |
+| Training time budget | 300 s |
+| Total batch size | 2^19 tokens |
+| Stored parameters | **29.36 M** (upstream 8-layer GPT: 50.33 M) |
+| Estimated FLOPs/token | **239.1 M** (same as upstream 8-layer GPT) |
+
+Stored-parameter breakdown: `wte` 4.19 M, `lm_head` 4.19 M, value embeddings 8.39 M, shared block matrices 12.58 M, `loop_embeds` 1,024, scalars 16.
+
+The FLOP estimate counts shared blocks once per loop and the attention cost once per effective layer. It matches the unlooped 8-layer configuration at the same width.
+
+**Not yet measured:** this repository has not been benchmarked on a GPU here. The first thing to do on a GPU machine is establish the baseline `val_bpb` as described in [`program.md`](program.md).
+
+## Quick start (GPU training)
+
+Requirements: a single NVIDIA GPU (upstream is tuned for H100), Python 3.10+, and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-
-# 1. Install uv project manager (if you don't already have it)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# 2. Install dependencies
+# 1. Install dependencies
 uv sync
 
-# 3. Download data and train tokenizer (one-time, ~2 min)
+# 2. Download data shards and train the BPE tokenizer (one-time, ~2 min)
 uv run prepare.py
 
-# 4. Manually run a single training experiment (~5 min)
+# 3. Run one baseline experiment (~5 minutes of training)
 uv run train.py
 ```
 
-If the above commands all work ok, your setup is working and you can go into autonomous research mode.
+If you run out of VRAM, lower `DEVICE_BATCH_SIZE` in `train.py` and keep `TOTAL_BATCH_SIZE` divisible by `DEVICE_BATCH_SIZE * MAX_SEQ_LEN` (both are powers of two by default). The training/eval path still requires CUDA; `prepare.py` is unchanged from upstream and is not modified by research experiments.
 
-## Running the agent
+Expected summary format at the end of a run:
 
-Simply spin up your Claude/Codex or whatever you want in this repo (and disable all permissions), then you can prompt something like:
-
+```text
+---
+val_bpb:          <score>
+training_seconds: <seconds>
+total_seconds:    <seconds>
+peak_vram_mb:     <mb>
+mfu_percent:      <percent>
+total_tokens_M:   <tokens>
+num_steps:        <steps>
+num_params_M:     29.4
+depth:            8
+unique_layers:    4
+n_loops:          2
 ```
-Hi have a look at program.md and let's kick off a new experiment! let's do the setup first.
+
+## Running the autonomous research loop
+
+Start your coding agent in this repository and point it at `program.md`:
+
+```text
+Read program.md and let's kick off a new experiment. Let's do the setup first.
 ```
 
-The `program.md` file is essentially a super lightweight "skill".
+`program.md` has been adapted for this project: it keeps the fixed-budget, single-file experimental protocol and adds research directions specific to looped transformers (loop count, loop embeddings/injection, adaptive per-step scalars, step-specific adapters, schedule/optimizer interactions, and scaling effective vs. unique depth). During autonomous runs, the agent should only edit `train.py`; `prepare.py` and `evaluate_bpb` stay fixed.
+
+## CPU tests
+
+The model is importable and testable without a GPU. FlashAttention-3 is loaded lazily, the optimizer falls back to eager steps, and attention uses an SDPA reference path.
+
+```bash
+uv run python -m unittest discover -s tests -v
+# or, if torch is already installed:
+python -m unittest discover -s tests -v
+```
+
+The 10 tests cover: config sizing, parameter count and FLOP accounting, weight-sharing execution counts, loop-embedding gradients, causality with mixed sliding windows, GQA + windowed-attention correctness against a reference, a full backward + MuonAdamW optimizer step, and a tiny fixed-batch training run that must reduce loss. CPU tests do **not** replace the real CUDA 5-minute `val_bpb` benchmark.
 
 ## Project structure
 
+```text
+prepare.py          fixed data prep, tokenizer, dataloader, evaluate_bpb (unchanged upstream)
+train.py            looped GPT model, Muon + AdamW optimizer, training loop (agent edits this)
+program.md          instructions and research directions for the autonomous agent
+tests/test_looped.py CPU unit/regression tests for the looped transformer
+pyproject.toml      dependencies
+README.md           this file
 ```
-prepare.py      — constants, data prep + runtime utilities (do not modify)
-train.py        — model, optimizer, training loop (agent modifies this)
-program.md      — agent instructions
-pyproject.toml  — dependencies
-```
 
-## Design choices
+Inherited helper files from upstream (`analysis.ipynb`, `progress.png`, `uv.lock`, `.python-version`) are kept for compatibility with the autoresearch workflow.
 
-- **Single file to modify.** The agent only touches `train.py`. This keeps the scope manageable and diffs reviewable.
-- **Fixed time budget.** Training always runs for exactly 5 minutes, regardless of your specific platform. This means you can expect approx 12 experiments/hour and approx 100 experiments while you sleep. There are two upsides of this design decision. First, this makes experiments directly comparable regardless of what the agent changes (model size, batch size, architecture, etc). Second, this means that autoresearch will find the most optimal model for your platform in that time budget. The downside is that your runs (and results) become not comparable to other people running on other compute platforms.
-- **Self-contained.** No external dependencies beyond PyTorch and a few small packages. No distributed training, no complex configs. One GPU, one file, one metric.
+## Design notes and caveats
 
-## Platform support
+- **Why weight sharing?** In a fixed 5-minute budget, a shared block can receive gradient signal from every loop, which improves parameter efficiency and lets the model trade stored parameters for more effective depth. Whether this baseline beats an unlooped GPT at equal FLOPs is an empirical question for the research loop.
+- **Loop count constraint.** `DEPTH` must be divisible by `N_LOOPS`; for example, `DEPTH=8, N_LOOPS=2` gives 4 unique blocks, and `DEPTH=8, N_LOOPS=4` gives 2 unique blocks at the same width. Setting `N_LOOPS=1` recovers the unlooped baseline.
+- **Value embeddings** are shared per unique block, not per effective step, to preserve the parameter savings. Making them per-step (or removing them) is a valid follow-up experiment.
+- **MFU** uses upstream's H100 bf16 peak constant, so the reported percentage is only meaningful on H100-class hardware.
+- **Causality and sliding windows** use the upstream FA3 path on CUDA. The CPU fallback is for tests; `left` means each query attends to at most `left` previous tokens plus itself.
 
-This code currently requires that you have a single NVIDIA GPU. In principle it is quite possible to support CPU, MPS and other platforms but this would also bloat the code. I'm not 100% sure that I want to take this on personally right now. People can reference (or have their agents reference) the full/parent nanochat repository that has wider platform support and shows the various solutions (e.g. a Flash Attention 3 kernels fallback implementation, generic device support, autodetection, etc.), feel free to create forks or discussions for other platforms and I'm happy to link to them here in the README in some new notable forks section or etc.
+## Attribution and license
 
-Seeing as there seems to be a lot of interest in tinkering with autoresearch on much smaller compute platforms than an H100, a few extra words. If you're going to try running autoresearch on smaller computers (Macbooks etc.), I'd recommend one of the forks below. On top of this, here are some recommendations for how to tune the defaults for much smaller models for aspiring forks:
-
-1. To get half-decent results I'd use a dataset with a lot less entropy, e.g. this [TinyStories dataset](https://huggingface.co/datasets/karpathy/tinystories-gpt4-clean). These are GPT-4 generated short stories. Because the data is a lot narrower in scope, you will see reasonable results with a lot smaller models (if you try to sample from them after training).
-2. You might experiment with decreasing `vocab_size`, e.g. from 8192 down to 4096, 2048, 1024, or even - simply byte-level tokenizer with 256 possibly bytes after utf-8 encoding.
-3. In `prepare.py`, you'll want to lower `MAX_SEQ_LEN` a lot, depending on the computer even down to 256 etc. As you lower `MAX_SEQ_LEN`, you may want to experiment with increasing `DEVICE_BATCH_SIZE` in `train.py` slightly to compensate. The number of tokens per fwd/bwd pass is the product of these two.
-4. Also in `prepare.py`, you'll want to decrease `EVAL_TOKENS` so that your validation loss is evaluated on a lot less data.
-5. In `train.py`, the primary single knob that controls model complexity is the `DEPTH` (default 8, here). A lot of variables are just functions of this, so e.g. lower it down to e.g. 4.
-6. You'll want to most likely use `WINDOW_PATTERN` of just "L", because "SSSL" uses alternating banded attention pattern that may be very inefficient for you. Try it.
-7. You'll want to lower `TOTAL_BATCH_SIZE` a lot, but keep it powers of 2, e.g. down to `2**14` (~16K) or so even, hard to tell.
-
-I think these would be the reasonable hyperparameters to play with. Ask your favorite coding agent for help and copy paste them this guide, as well as the full source code.
-
-## Notable forks
-
-- [miolini/autoresearch-macos](https://github.com/miolini/autoresearch-macos) (MacOS)
-- [trevin-creator/autoresearch-mlx](https://github.com/trevin-creator/autoresearch-mlx) (MacOS)
-- [jsegov/autoresearch-win-rtx](https://github.com/jsegov/autoresearch-win-rtx) (Windows)
-- [andyluo7/autoresearch](https://github.com/andyluo7/autoresearch) (AMD)
-
-## License
-
-MIT
+Derived from [`karpathy/autoresearch`](https://github.com/karpathy/autoresearch) (MIT), which in turn simplifies [`nanochat`](https://github.com/karpathy/nanochat). `prepare.py` and the optimizer/training harness originate there. See [`LICENSE`](LICENSE).
